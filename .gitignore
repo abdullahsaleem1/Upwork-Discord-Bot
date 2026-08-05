@@ -1,0 +1,55 @@
+# ===========================
+# SENSITIVE FILES - DO NOT UPLOAD
+# ===========================
+.env
+upwork_cookies.json
+
+# ===========================
+# LOGS
+# ===========================
+bot.log
+*.log
+
+# ===========================
+# PYTHON
+# ===========================
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+
+# Virtual Environment
+venv/
+env/
+ENV/
+.venv/
+
+# ===========================
+# DATABASE
+# ===========================
+*.db
+*.sqlite
+*.sqlite3
+
+# ===========================
+# OS FILES
+# ===========================
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===========================
+# IDE / EDITOR
+# ===========================
+.vscode/
+.idea/
+*.suo
+*.user
+
+# ===========================
+# TEST ARTIFACTS
+# ===========================
+.pytest_cache/
+
+downloaded_files/

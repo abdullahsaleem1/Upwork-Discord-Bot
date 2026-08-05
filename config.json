@@ -1,0 +1,23 @@
+{
+  "search_queries": [
+    {
+      "keyword": "data analyst",
+      "channel_id": "1494629663526354965"
+    },
+    {
+      "keyword": "devops",
+      "channel_id": "1494629667913597091"
+    },
+    {
+      "keyword": "dot net",
+      "channel_id": "1494629678986690600"
+    },
+    {
+      "keyword": "python",
+      "channel_id": "1494301616092876810"
+    }
+  ],
+  "fetch_interval_seconds": 300,
+  "jobs_per_fetch": 10,
+  "token_refresh_hours": 11
+}
