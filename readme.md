@@ -71,11 +71,16 @@ Keywords are configured in [config.json](config.json):
   "search_queries": [
     {"keyword": "python", "channel_id": "123456789012345678"}
   ],
-  "fetch_interval_seconds": 300,
+  "fetch_interval_seconds": 60,
   "jobs_per_fetch": 10,
+  "fetch_details": false,
   "token_refresh_hours": 11
 }
 ```
+
+- `fetch_interval_seconds` — how often each keyword is scanned (default `60`).
+- `jobs_per_fetch` — how many newest jobs are checked per keyword per cycle.
+- `fetch_details` — enable/disable the full job-details request (description, client info) for every new job. **Currently `false`** because Upwork gates the details GraphQL fields behind a *logged-in* oauth2 scope; with a visitor session the details call returns a scope error for every job. Set to `true` only if you run the refresh with a logged-in account (see "Details vs visitor session" below).
 
 #### Keyword → channel mapping workflow
 
@@ -118,6 +123,55 @@ Notes:
 - If Upwork requires an interactive login/challenge, run refresh **without** `--headless`.
 - `upwork_cookies.json` is sensitive (it represents your session). Keep it private.
 
+## Details vs visitor session
+
+- **Search** works with a visitor (logged-out) session via `curl_cffi` (Chrome TLS/fingerprint impersonation).
+- **Job details** (full description, client info, proposals) are gated behind logged-in oauth2 scopes. With the current visitor session, `fetch_full_details` returns a scope error, so `fetch_details` is set to `false` and threads show the search snippet. To enable full details you need a logged-in token from a refresh that starts from an authenticated session; there is no visitor-token workaround for these fields.
+
+## Troubleshooting
+
+### `403 Forbidden` / Cloudflare on search
+
+Upwork blocks plain `httpx`/`requests` because they expose a non-Chrome TLS fingerprint. The scraper uses `curl_cffi` with `impersonate="chrome"` to match a real Chrome fingerprint, and only sends headers it would actually send. If you still see 403s:
+
+1. Run the probe to see the raw status/body:
+
+```powershell
+python -m scraper.upwork_scraper --keyword "python" --count 3 --probe
+```
+
+2. A 200 with results means the session is fine.
+3. If the search request is 403 but your browser works, refresh the cookies (`python -m auth.cookie_manager --refresh`), then re-probe.
+
+### Details request returns a scope/permissions error
+
+This is expected with a visitor session (see "Details vs visitor session"). It does not affect job posting — the bot degrades to the search snippet.
+
+### Session expiry (401 on search)
+
+The bot auto-triggers a browser refresh and retries. You can also force one:
+
+```powershell
+python -m auth.token_refresher --force
+```
+
+### Everything is `No new jobs found`
+
+Run the one-keyword test to isolate scraper vs database:
+
+```powershell
+python -m scraper.upwork_scraper --keyword "python" --count 10
+```
+
+If results appear but the bot reports nothing new, existing jobs were already marked seen. To start fresh or seed:
+
+```powershell
+python -m database.db_manager --list
+python -m database.db_manager --mark-current-seen --count 5
+```
+
+(`--mark-current-seen` pre-seeds the DB with currently-live jobs so old listings are not re-posted after a DB reset.)
+
 ## Running the bot
 
 ```powershell
@@ -155,7 +209,7 @@ python -m auth.token_refresher --force
 - Python 3.10+
 - `asyncio`
 - `discord.py`
-- `httpx` (async HTTP client)
+- `curl_cffi` (async HTTP client with Chrome TLS impersonation)
 - SeleniumBase (browser automation for refreshing cookies/tokens)
 - SQLite (via `sqlite3`)
 - `python-dotenv`

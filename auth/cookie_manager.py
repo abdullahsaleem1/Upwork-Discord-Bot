@@ -1,4 +1,5 @@
 import argparse
+import http.cookiejar
 import json
 import logging
 import os
@@ -18,16 +19,57 @@ REFRESH_THRESHOLD_HOURS = 11.5  # Refresh 30 mins before expiry
 COOKIE_MAX_AGE_HOURS = 2  # Refresh cookies after 2 hours
 MIN_COOKIE_COUNT = 30  # Below this, session is usually incomplete (often leads to 403)
 
+# Persistent Chrome profile so a manual Upwork login survives restarts and can be
+# refreshed headlessly in the background without the user logging in again.
+PROFILE_DIR = str(PROJECT_ROOT / ".chrome_profile")
+AUTH_STATUS_FILE = str(PROJECT_ROOT / "upwork_auth_status.json")
+
 
 class CookieManager:
-    def __init__(self):
+    def __init__(self, refresh_threshold_hours: float | None = None):
         self.cookies_file = COOKIES_FILE
+        self.profile_dir = PROFILE_DIR
         self.raw_cookies = []
         self.cookies_dict = {}
         self.last_refresh = None
         self.token_issued_at = None  # Track when token was obtained
         self.local_storage_token = None
+        self.is_authenticated = False  # True when the session has full (logged-in) scope
+        self._refresh_threshold_hours = (
+            refresh_threshold_hours if refresh_threshold_hours else REFRESH_THRESHOLD_HOURS
+        )
         self.load_cookies()
+        self._load_auth_status()
+
+    def set_refresh_threshold_hours(self, hours: float) -> None:
+        """Override the proactive-refresh threshold (from config.json)."""
+        self._refresh_threshold_hours = max(1.0, float(hours))
+
+    def _load_auth_status(self) -> None:
+        """Restore the last known logged-in state and localStorage token (best-effort)."""
+        try:
+            with open(AUTH_STATUS_FILE, 'r', encoding='utf-8') as f:
+                status = json.load(f)
+            self.is_authenticated = bool(status.get('authenticated', False))
+            token = status.get('token')
+            if token:
+                self.local_storage_token = token
+        except Exception:
+            pass
+
+    def _save_auth_status(self, authenticated: bool, token: str | None = None) -> None:
+        """Persist login state and the localStorage oauth token across restarts."""
+        tmp_path = f"{AUTH_STATUS_FILE}.tmp"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump({
+                "authenticated": bool(authenticated),
+                "token": token or self.local_storage_token or "",
+                "updated_at": datetime.now().isoformat(),
+            }, f)
+        os.replace(tmp_path, AUTH_STATUS_FILE)
+        self.is_authenticated = bool(authenticated)
+        if token:
+            self.local_storage_token = token
 
     def load_cookies(self):
         """Load cookies from disk."""
@@ -43,6 +85,11 @@ class CookieManager:
             if os.path.exists(self.cookies_file):
                 mtime = os.path.getmtime(self.cookies_file)
                 self.last_refresh = datetime.fromtimestamp(mtime)
+                # Persist the token-issue timestamp across restarts using the file
+                # mtime: save_cookies() stamps both at the same instant, so the mtime
+                # is a good proxy for "when the token was issued".
+                if self.token_issued_at is None:
+                    self.token_issued_at = self.last_refresh
             
             logger.info(f"Cookies loaded: {len(self.raw_cookies)}")
             return True
@@ -117,6 +164,46 @@ class CookieManager:
                     continue
         return jar
 
+    def get_cookiejar(self) -> http.cookiejar.CookieJar:
+        """Return a requests/curl_cffi-compatible CookieJar preserving domain/path.
+
+        The old httpx-only jar couldn't be passed to curl_cffi, so the job-details
+        request silently sent no cookies (and always got 403). This jar is shared by
+        all HTTP requests to Upwork.
+        """
+        jar = http.cookiejar.CookieJar()
+        for c in self.raw_cookies or []:
+            name = c.get('name')
+            value = c.get('value')
+            if not name or value is None:
+                continue
+            try:
+                domain = (c.get('domain') or 'www.upwork.com').lstrip('.')
+                path = c.get('path') or '/'
+                cookie = http.cookiejar.Cookie(
+                    version=0,
+                    name=str(name),
+                    value=str(value),
+                    port=None,
+                    port_specified=False,
+                    domain=domain,
+                    domain_specified=bool(c.get('domain')),
+                    domain_initial_dot=bool(c.get('domain', '').startswith('.')),
+                    path=path,
+                    path_specified=True,
+                    secure=bool(c.get('secure')),
+                    expires=None,
+                    discard=True,
+                    comment=None,
+                    comment_url=None,
+                    rest={'HttpOnly': bool(c.get('httpOnly'))},
+                    rfc2109=False,
+                )
+                jar.set_cookie(cookie)
+            except Exception:
+                continue
+        return jar
+
     def get_cookie_header(self) -> str:
         """Return a single Cookie header string (best-effort).
 
@@ -177,6 +264,55 @@ class CookieManager:
             self.cookies_dict.get('asct_vt', '')
         )
 
+    @staticmethod
+    def _detect_login_state(driver) -> bool:
+        """Quick first-pass check that the browser is not parked on a login wall.
+
+        Upwork redirects logged-out visitors away from work pages to a login or
+        account-security page, so the URL is a fast (but not sufficient) signal.
+        """
+        try:
+            url = (driver.current_url or "").lower()
+            for blocked in ("/login", "account-security", "abuse_google", "password-recovery", "signup"):
+                if blocked in url:
+                    return False
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _verify_authenticated(driver) -> bool:
+        """Definitively check the session token has full (logged-in) oauth2 scope.
+
+        Job details (description, client info, proposals) are gated behind a
+        logged-in scope. We call the details GraphQL endpoint from inside the
+        browser; a visitor token gets a "permissions/scopes" error, a logged-in
+        token does not. This is the authoritative signal used by --login and the
+        background refresh.
+        """
+        try:
+            result = driver.execute_script("""
+                var token = localStorage.getItem('oauth2_global_js_token') || '';
+                if (!token) { return 'NO_TOKEN'; }
+                var xhr = new XMLHttpRequest();
+                xhr.open('POST', '/api/graphql/v1?alias=visitorJobDetails', false);
+                xhr.setRequestHeader('Content-Type', 'application/json');
+                xhr.setRequestHeader('Authorization', 'Bearer ' + token);
+                xhr.send(JSON.stringify({
+                    query: 'query VisitorJobDetails($ciphertext: String!) { jobDetailsV2(ciphertext: $ciphertext) { job { id } } }',
+                    variables: {ciphertext: '~022084279516251379917'}
+                }));
+                return xhr.status + '|' + xhr.responseText;
+            """)
+            if not result or result.startswith('NO_TOKEN'):
+                return False
+            status, _, body = result.partition('|')
+            if str(status).strip() != '200':
+                return False
+            return 'permissions/scopes' not in body
+        except Exception:
+            return False
+
     def is_expired(self):
         """Return True if the cookie jar is older than the allowed age."""
         if not self.last_refresh:
@@ -201,7 +337,7 @@ class CookieManager:
         if not self.token_issued_at:
             return False
         age = datetime.now() - self.token_issued_at
-        return age > timedelta(hours=REFRESH_THRESHOLD_HOURS)
+        return age > timedelta(hours=self._refresh_threshold_hours)
 
     def get_token_age_hours(self):
         """Return token age in hours (if known)."""
@@ -222,13 +358,18 @@ class CookieManager:
     def refresh(self, notify_callback=None, max_retries=3, headless=True):
         """Refresh cookies and token by driving a browser session.
 
+        Uses a persistent Chrome profile so a previous manual login keeps working
+        across restarts and refreshes. Detects whether the resulting session is
+        logged-in (full details scope) or visitor, and persists that status.
+
         Returns: (success: bool, error_msg: str | None)
         """
         logger.info(f"Refreshing cookies via browser {'(headless)' if headless else '(visible)'}...")
+        os.makedirs(self.profile_dir, exist_ok=True)
 
         for attempt in range(max_retries):
             try:
-                with SB(uc=True, headless=headless) as sb:
+                with SB(uc=True, headless=headless, user_data_dir=self.profile_dir) as sb:
                     # Open Upwork home page first.
                     sb.driver.get("https://www.upwork.com")
                     time.sleep(2)
@@ -274,9 +415,22 @@ class CookieManager:
                         new_dict.get('asct_vt', '')
                     )
 
+                    # Determine whether the session has full (logged-in) scope.
+                    authenticated = self._verify_authenticated(sb.driver)
+
                     if new_token and len(new_cookies) >= MIN_COOKIE_COUNT:
                         self.save_cookies(new_cookies)
-                        logger.info(f"✅ Auth Refreshed! Cookies: {len(new_cookies)} | Token found: {bool(new_token)}")
+                        self._save_auth_status(authenticated, auth_token)
+                        logger.info(
+                            f"✅ Auth Refreshed! Cookies: {len(new_cookies)} | Token found: {bool(new_token)} "
+                            f"| Logged-in (full job details): {authenticated}"
+                        )
+                        if not authenticated:
+                            logger.warning(
+                                "Session is a VISITOR session - client info, proposals and full "
+                                "descriptions will be unavailable. To log in once and keep it: "
+                                "python -m auth.cookie_manager --login"
+                            )
                         return (True, None)
                     else:
                         error_msg = (
@@ -298,6 +452,73 @@ class CookieManager:
                     return (False, error_msg)
         
         return (False, "All refresh attempts failed")
+
+    def login(self, timeout_seconds: int = 300) -> bool:
+        """Open a visible browser and wait for the user to log in to Upwork.
+
+        The session is stored in a persistent Chrome profile and the cookies/token
+        are saved, so the background refresher can keep it alive without the user
+        logging in again.
+        """
+        os.makedirs(self.profile_dir, exist_ok=True)
+        logger.info("Opening visible browser for manual Upwork login...")
+        try:
+            with SB(uc=True, headless=False, user_data_dir=self.profile_dir) as sb:
+                sb.driver.get("https://www.upwork.com")
+                time.sleep(3)
+
+                # Inject previously saved cookies so the session stays warm.
+                for cookie in self.raw_cookies:
+                    try:
+                        sb.driver.add_cookie({
+                            'name': cookie['name'],
+                            'value': cookie['value'],
+                            'domain': cookie.get('domain') or '.upwork.com',
+                            'path': cookie.get('path') or '/',
+                        })
+                    except:
+                        pass
+
+                # Work page - logged-out visitors get redirected to a login page.
+                sb.driver.get("https://www.upwork.com/nx/find-work/")
+
+                print("=" * 60)
+                print("LOG IN TO UPWORK IN THE BROWSER WINDOW.")
+                print("This window will auto-detect the login and save the session.")
+                print("=" * 60)
+
+                start = time.time()
+                while time.time() - start < timeout_seconds:
+                    try:
+                        if not self._detect_login_state(sb.driver):
+                            # Still on the login wall - keep waiting.
+                            time.sleep(2)
+                            continue
+                        if self._verify_authenticated(sb.driver):
+                            break
+                        time.sleep(2)
+                    except Exception:
+                        time.sleep(2)
+
+                if not self._verify_authenticated(sb.driver):
+                    logger.error("Login timeout/not detected. Run again and complete login in the browser.")
+                    return False
+
+                # Capture the authenticated session.
+                sb.driver.get("https://www.upwork.com/nx/search/jobs/?q=python+developer")
+                time.sleep(12)
+                new_cookies = sb.driver.get_cookies()
+                auth_token = sb.driver.execute_script("return localStorage.getItem('oauth2_global_js_token')")
+                if auth_token:
+                    self.local_storage_token = auth_token
+                if new_cookies:
+                    self.save_cookies(new_cookies)
+                self._save_auth_status(True, auth_token)
+                logger.info("✅ Upwork login captured and persisted. Full job details are now available.")
+                return True
+        except Exception as e:
+            logger.error(f"Login failed: {e}")
+            return False
 
     def get_age_string(self):
         """Human-readable cookie/token freshness summary."""
@@ -338,11 +559,20 @@ def cli(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Upwork cookies/token utility")
     parser.add_argument('--show', action='store_true', help='Show current cookie/token status')
     parser.add_argument('--refresh', action='store_true', help='Refresh cookies/tokens via browser')
+    parser.add_argument('--login', action='store_true',
+                        help='Open a visible browser to log in once; session persists across restarts')
     parser.add_argument('--headless', action='store_true', help='Run refresh in headless mode')
     parser.add_argument('--retries', type=int, default=3, help='Max refresh retries (default: 3)')
     args = parser.parse_args(argv)
 
     cm = CookieManager()
+
+    if args.login:
+        if cm.login():
+            print("[AUTH] Login saved. Run the bot now - full job details will be posted.")
+            return 0
+        print("[AUTH] Login not detected. Complete the login in the browser window and re-run.")
+        return 2
 
     if args.refresh:
         ok, err = cm.refresh(max_retries=args.retries, headless=args.headless)
@@ -350,14 +580,16 @@ def cli(argv: list[str] | None = None) -> int:
             print(f"[AUTH] Refresh failed: {err}")
             return 2
 
-    if args.show or (not args.refresh):
+    if args.show or (not args.refresh and not args.login):
         cm.load_cookies()
         token = cm.get_auth_token()
         print("[AUTH] Cookie manager status")
         print(f"  Cookies file: {cm.cookies_file}")
+        print(f"  Persistent profile: {cm.profile_dir}")
         print(f"  Cookies loaded: {len(cm.raw_cookies or [])}")
         print(f"  Last refresh: {_format_dt(cm.last_refresh)}")
         print(f"  Token present: {bool(token)}")
+        print(f"  Logged-in (full job details): {'YES' if cm.is_authenticated else 'NO (visitor session)'}")
         age = cm.get_token_age_hours()
         exp = cm.get_token_expiry_in_hours()
         if age is not None:

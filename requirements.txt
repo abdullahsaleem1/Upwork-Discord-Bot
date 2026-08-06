@@ -4,3 +4,4 @@ seleniumbase>=4.32.0
 psutil==5.9.8
 discord.py==2.3.2
 httpx==0.27.0
+curl_cffi>=0.15.0

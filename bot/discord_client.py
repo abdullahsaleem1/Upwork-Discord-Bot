@@ -194,12 +194,25 @@ class UpworkDiscordBot:
         logger.info(f"[CONFIG] Startup sync discovered {len(discovered)} keyword channel(s) under category '{self.category_name}'.")
         return discovered
 
-    async def start(self):
-        """Start the Discord bot in the background"""
-        asyncio.create_task(self.client.start(self.token))
-        # Wait for login
+    async def start(self, timeout: int = 60):
+        """Start the Discord bot in the background and wait until it is ready.
+
+        Returns True when logged in, False on timeout or login failure so the
+        orchestrator can degrade gracefully instead of hanging forever.
+        """
+        self._login_task = asyncio.create_task(self.client.start(self.token))
+        elapsed = 0
         while not self.client.is_ready():
+            if elapsed >= timeout:
+                logger.error(f"Discord login timed out after {timeout}s; check DISCORD_TOKEN.")
+                return False
+            if self._login_task.done():
+                exc = self._login_task.exception()
+                logger.error(f"Discord login failed: {exc}")
+                return False
             await asyncio.sleep(1)
+            elapsed += 1
+        return True
 
     async def ensure_keywords_channels(self, keywords):
         """
@@ -264,6 +277,24 @@ class UpworkDiscordBot:
 
         return updated_mappings
 
+    async def _retry_on_429(self, coro_factory, what: str, max_retries: int = 3):
+        """Call an async Discord operation, retrying when rate limited (429)."""
+        for attempt in range(max_retries):
+            try:
+                return await coro_factory()
+            except discord.HTTPException as e:
+                if e.status == 429:
+                    retry_after = getattr(e, 'retry_after', 2)
+                    logger.warning(
+                        f"Discord rate limited during {what}; retrying in {retry_after:.1f}s "
+                        f"(attempt {attempt + 1}/{max_retries})"
+                    )
+                    await asyncio.sleep(max(0, retry_after))
+                    continue
+                raise
+        logger.error(f"Discord rate limit persisted during {what}; giving up.")
+        return None
+
     async def post_job(self, keyword, job_data):
         """Post a job to the mapped channel and create a thread"""
         channel_id = self.channel_mappings.get(keyword)
@@ -276,9 +307,11 @@ class UpworkDiscordBot:
             logger.error(f"Could not find Discord channel with ID: {channel_id}")
             return
 
-        title = strip_upwork_highlight_markers(job_data.get('title', ''))
+        title = strip_upwork_highlight_markers(job_data.get('title', '')) or "Untitled job"
         description = strip_upwork_highlight_markers(job_data.get('description', ''))
         skills = sanitize_skill_list(job_data.get('skills', []), limit=5)
+        client = job_data.get('client', {}) or {}
+        detected_at = datetime.now().strftime('%H:%M')
 
         # The main channel message is intentionally short: embeds have practical size limits,
         # and keeping the channel readable matters more than posting the full description.
@@ -292,55 +325,74 @@ class UpworkDiscordBot:
         embed.add_field(name="💰 Budget", value=job_data.get('budget', ''), inline=True)
         embed.add_field(name="📊 Level", value=job_data.get('level', ''), inline=True)
         embed.add_field(name="🕒 Posted", value=job_data.get('posted', ''), inline=True)
+        embed.add_field(name="🕐 Detected", value=f"{detected_at} (24h)", inline=True)
+        embed.add_field(name="📋 Proposals", value=job_data.get('proposals', 'N/A'), inline=True)
         embed.add_field(name="🛠️ Skills", value=", ".join(skills) if skills else "N/A", inline=False)
-        
+
         # Client Info
         client_info = (
-            f"✅ Payment: {job_data['client']['payment_verified']}\n"
-            f"📍 Location: {job_data['client']['location']}\n"
-            f"💸 Spent: {job_data['client']['total_spent']}"
+            f"{client.get('payment_verified', 'Unknown')}\n"
+            f"📍 Location: {client.get('location', 'Unknown')}\n"
+            f"💸 Spent: {client.get('total_spent', 'N/A')}"
         )
         embed.add_field(name="👤 Client Info", value=client_info, inline=False)
-        
+
         embed.set_footer(text=f"Keyword Source: {keyword}")
 
         try:
             # Send main message
-            message = await channel.send(embed=embed)
-            
+            message = await self._retry_on_429(lambda: channel.send(embed=embed), "channel send")
+            if message is None:
+                return None
+
             # Thread keeps the keyword channel clean while still preserving the full payload
             # (description + metadata) for anyone who wants to dig in.
             thread_name = f"Details: {title[:80]}"
-            thread = await message.create_thread(
-                name=thread_name,
-                auto_archive_duration=60
+            thread = await self._retry_on_429(
+                lambda: message.create_thread(name=thread_name, auto_archive_duration=60),
+                "thread creation",
             )
-            
-            # Post full description in thread
+            if thread is None:
+                logger.warning("Thread creation failed; job posted without thread.")
+                return message
+
+            # Post full details in thread
             full_details = (
                 f"**Full Job Description**:\n"
                 f"{description}\n\n"
                 f"**Job Details**:\n"
-                f"- Typ: {job_data.get('job_type', '')}\n"
+                f"- Type: {job_data.get('job_type', '')}\n"
+                f"- Experience Level: {job_data.get('level', '')}\n"
                 f"- Duration: {job_data.get('duration', '')}\n"
                 f"- Proposals: {job_data.get('proposals', '')}\n"
-                f"- Link: {job_data.get('url', '')}"
+                f"- Budget: {job_data.get('budget', '')}\n\n"
+                f"**Client Details**:\n"
+                f"- Payment: {client.get('payment_verified', 'Unknown')}\n"
+                f"- Location: {client.get('location', 'Unknown')}\n"
+                f"- Total Spent: {client.get('total_spent', 'N/A')}\n"
+                f"- Total Hires: {client.get('total_hires', 'N/A')}\n"
+                f"- Jobs Posted: {client.get('jobs_posted', 'N/A')}\n"
+                f"- Hire Rate: {client.get('hire_rate', 'N/A')}\n"
+                f"- Member Since: {client.get('member_since', 'N/A')}\n\n"
+                f"**Apply**: {job_data.get('url', '')}"
             )
-            
+
             # Message limit check (2000 chars)
             if len(full_details) > 1900:
-                parts = [full_details[i:i+1900] for i in range(0, len(full_details), 1900)]
+                parts = [full_details[i:i + 1900] for i in range(0, len(full_details), 1900)]
                 for part in parts:
-                    await thread.send(part)
+                    await self._retry_on_429(lambda: thread.send(part), "thread send")
             else:
-                await thread.send(full_details)
-                
+                await self._retry_on_429(lambda: thread.send(full_details), "thread send")
+
             logger.info(f"✅ Posted job to Discord: {title} (Thread: {thread_name})")
             return message
-            
+
         except Exception as e:
             logger.error(f"Failed to post job to Discord: {e}")
             return None
 
     async def close(self):
+        if self.client.is_closed():
+            return
         await self.client.close()

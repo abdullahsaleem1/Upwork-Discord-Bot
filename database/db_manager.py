@@ -214,7 +214,104 @@ class DatabaseManager:
                 logger.error(f"Cleanup error: {e}")
                 return 0
 
+    def clear_seen_jobs(self) -> int:
+        """Delete all rows from seen_jobs so previously fetched jobs can be re-posted."""
+        with self.db_lock:
+            try:
+                cursor = self._get_cursor()
+                cursor.execute("DELETE FROM seen_jobs")
+                deleted = cursor.rowcount
+                self.connection.commit()
+                cursor.close()
+                logger.info(f"[DB] Cleared {deleted} seen jobs")
+                return deleted
+            except sqlite3.Error as e:
+                logger.error(f"clear_seen_jobs error: {e}")
+                return 0
+
     def close(self):
         if self.connection:
             self.connection.close()
             logger.info("Database connection closed")
+
+
+async def _seed_current_seen(count: int) -> int:
+    """Mark currently-live Upwork search results as already seen (no Discord posts).
+
+    Use this once after a DB reset (or first deploy) so the bot doesn't re-post every
+    currently-live listing as 'new' on its first run.
+    """
+    import json
+    from pathlib import Path
+
+    from auth.cookie_manager import CookieManager
+    from scraper.upwork_scraper import UpworkScraper
+
+    config_path = Path(__file__).resolve().parents[1] / 'config.json'
+    config = json.loads(config_path.read_text(encoding='utf-8'))
+
+    db = DatabaseManager()
+    cm = CookieManager()
+    scraper = UpworkScraper(cm)
+    total = 0
+    try:
+        for q in config.get('search_queries', []) or []:
+            if not isinstance(q, dict):
+                continue
+            kw = q.get('keyword')
+            if not kw:
+                continue
+            results = await scraper.fetch_jobs(search_query=kw, count=count)
+            if not results:
+                print(f"[SEED] {kw}: no results or auth issue (got {results!r})")
+                continue
+            for r in results:
+                job_id = r.get('id')
+                title = r.get('title', '')
+                if job_id:
+                    db.mark_job_seen(str(job_id), kw, title)
+                    total += 1
+            print(f"[SEED] {kw}: marked {len(results)} live jobs as seen")
+        print(f"[SEED] Done. {total} jobs seeded into seen_jobs.")
+        return 0
+    finally:
+        await scraper.close()
+        db.close()
+
+
+def cli(argv: list[str] | None = None) -> int:
+    import argparse
+    import asyncio
+
+    parser = argparse.ArgumentParser(description="Upwork bot database utilities")
+    parser.add_argument(
+        '--mark-current-seen',
+        action='store_true',
+        help='Mark currently-live Upwork jobs as seen so they are not re-posted after a DB reset',
+    )
+    parser.add_argument(
+        '--clear',
+        action='store_true',
+        help='Delete all previously fetched jobs from the database (they will be re-posted)',
+    )
+    parser.add_argument('--count', type=int, default=50, help='Jobs to fetch per keyword (default: 50)')
+    args = parser.parse_args(argv)
+
+    if args.clear:
+        db = DatabaseManager()
+        try:
+            deleted = db.clear_seen_jobs()
+            print(f"[DB] Cleared {deleted} previously fetched jobs from seen_jobs.")
+            return 0
+        finally:
+            db.close()
+
+    if args.mark_current_seen:
+        return asyncio.run(_seed_current_seen(args.count))
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(cli())

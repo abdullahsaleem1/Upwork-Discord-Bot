@@ -51,15 +51,21 @@ from database.db_manager import DatabaseManager
 from auth.token_refresher import AsyncTokenRefresher
 from auth.cookie_manager import CookieManager
 from bot.discord_client import UpworkDiscordBot
+from utils.memory_monitor import MemoryMonitor
 
 class UpworkBotOrchestrator:
     def __init__(self):
         self.config_path = str(Path(__file__).resolve().parent / 'config.json')
         self.config = self._load_config()
         self.db = DatabaseManager()
-        self.cookie_manager = CookieManager()
+        refresh_threshold = self.config.get('token_refresh_hours')
+        self.cookie_manager = CookieManager(
+            refresh_threshold_hours=refresh_threshold if refresh_threshold else None
+        )
         self.token_refresher = AsyncTokenRefresher(self.cookie_manager)
         self.scraper = UpworkScraper(self.cookie_manager) # Updated to use cookie_manager
+        self.memory_monitor = MemoryMonitor()
+        self._last_db_cleanup = None
         
         # Discord Bot Initialization
         initial_mappings: dict[str, str] = {}
@@ -101,42 +107,44 @@ class UpworkBotOrchestrator:
         
         # 1. Start Discord Bot
         if os.getenv("DISCORD_TOKEN"):
-            await self.discord_bot.start()
-
-            # 1.0 Startup sync: scan existing channels under category `upwork` and merge into config.json
-            try:
-                await self.discord_bot.sync_keywords_from_category()
-                self.config = self._load_config()
-            except Exception as e:
-                log.warning(f"Startup keyword sync failed; continuing with current config: {e}")
-            
-            # 1.1 AUTO-SETUP: Ensure channels exist for keywords
-            keywords = [q.get('keyword') for q in (self.config.get('search_queries', []) or []) if isinstance(q, dict) and q.get('keyword')]
-            updated_mappings = await self.discord_bot.ensure_keywords_channels(keywords)
-            
-            # 1.2 Save newly created IDs back to config.json
-            config_changed = False
-            for query_obj in self.config['search_queries']:
-                kw = query_obj['keyword']
-                if kw in updated_mappings and query_obj.get('channel_id') != updated_mappings[kw]:
-                    query_obj['channel_id'] = updated_mappings[kw]
-                    config_changed = True
-            
-            if config_changed:
-                log.info("💾 Updating config.json with new Discord channel IDs...")
+            logged_in = await self.discord_bot.start()
+            if not logged_in:
+                log.warning("Discord bot failed to log in; continuing in 'Log Only' mode.")
+            else:
+                # 1.0 Startup sync: scan existing channels under category `upwork` and merge into config.json
                 try:
-                    latest_config = self._load_config()
-                    latest_queries = latest_config.get('search_queries', [])
-                    for query_obj in latest_queries:
-                        kw = query_obj.get('keyword')
-                        if kw in updated_mappings and query_obj.get('channel_id') != updated_mappings[kw]:
-                            query_obj['channel_id'] = updated_mappings[kw]
-                    latest_config['search_queries'] = latest_queries
-                    self.config = latest_config
+                    await self.discord_bot.sync_keywords_from_category()
+                    self.config = self._load_config()
                 except Exception as e:
-                    log.warning(f"Failed to merge latest config before saving; writing current in-memory config: {e}")
+                    log.warning(f"Startup keyword sync failed; continuing with current config: {e}")
+                
+                # 1.1 AUTO-SETUP: Ensure channels exist for keywords
+                keywords = [q.get('keyword') for q in (self.config.get('search_queries', []) or []) if isinstance(q, dict) and q.get('keyword')]
+                updated_mappings = await self.discord_bot.ensure_keywords_channels(keywords)
+                
+                # 1.2 Save newly created IDs back to config.json
+                config_changed = False
+                for query_obj in self.config['search_queries']:
+                    kw = query_obj['keyword']
+                    if kw in updated_mappings and query_obj.get('channel_id') != updated_mappings[kw]:
+                        query_obj['channel_id'] = updated_mappings[kw]
+                        config_changed = True
+                
+                if config_changed:
+                    log.info("💾 Updating config.json with new Discord channel IDs...")
+                    try:
+                        latest_config = self._load_config()
+                        latest_queries = latest_config.get('search_queries', [])
+                        for query_obj in latest_queries:
+                            kw = query_obj.get('keyword')
+                            if kw in updated_mappings and query_obj.get('channel_id') != updated_mappings[kw]:
+                                query_obj['channel_id'] = updated_mappings[kw]
+                        latest_config['search_queries'] = latest_queries
+                        self.config = latest_config
+                    except Exception as e:
+                        log.warning(f"Failed to merge latest config before saving; writing current in-memory config: {e}")
 
-                self._save_config_atomic()
+                    self._save_config_atomic()
         else:
             log.warning("⚠️ DISCORD_TOKEN not found in .env. Bot will run in 'Log Only' mode.")
 
@@ -215,7 +223,8 @@ class UpworkBotOrchestrator:
                         # DUAL-QUERY Logic (Phase 2, Page 15): Fetch full details if new
                         ciphertext = raw_job.get('jobTile', {}).get('job', {}).get('ciphertext', '')
                         details = {}
-                        if ciphertext:
+                        fetch_details = self.config.get('fetch_details', True)
+                        if ciphertext and fetch_details:
                             log.info(f"  [DETAILS] Fetching full details for job: {job_id}")
                             details = await self.scraper.fetch_full_details(ciphertext)
                         
@@ -242,6 +251,21 @@ class UpworkBotOrchestrator:
                 await asyncio.sleep(2) # Small buffer between keywords
 
             # Jobs are persisted in SQLite via DatabaseManager.
+            
+            # Periodic health checks: memory (every 5 cycles) and DB cleanup (daily).
+            if cycle % 5 == 0:
+                memory_status = self.memory_monitor.check()
+                if memory_status == 'critical':
+                    log.error("CRITICAL memory usage detected. Consider restarting the bot.")
+            today = datetime.now().date()
+            if self._last_db_cleanup != today:
+                self._last_db_cleanup = today
+                try:
+                    deleted = self.db.cleanup_old_jobs(days=30)
+                    if deleted:
+                        log.info(f"🧹 DB cleanup removed {deleted} old jobs.")
+                except Exception as e:
+                    log.warning(f"DB cleanup failed: {e}")
             
             # Wait for next interval
             wait_time = self.config.get('fetch_interval_seconds', 300)

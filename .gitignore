@@ -3,6 +3,8 @@
 # ===========================
 .env
 upwork_cookies.json
+upwork_auth_status.json
+.chrome_profile/
 
 # ===========================
 # LOGS
