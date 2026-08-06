@@ -115,12 +115,10 @@ class AsyncTokenRefresher:
     def _run_refresh_sync(self, max_retries: int):
         """Wrapper to call the blocking refresh method.
 
-        Runs headless first so the background loop doesn't keep popping browser
-        windows. If headless can't establish a full session (common with Cloudflare
-        challenges) or the session has degraded to visitor (logged-out), it falls
-        back to a single visible run so the user can complete any login/challenge
-        manually. The persistent Chrome profile keeps the user logged in across
-        refreshes, so this should rarely need a full re-login.
+        Runs headless so the background loop doesn't keep popping browser windows.
+        If headless can't establish a full session (common with Cloudflare
+        challenges), it falls back to a single visible run so the user can complete
+        any challenge manually.
         """
         success, error_msg = self.cookie_manager.refresh(
             notify_callback=None,
@@ -128,17 +126,10 @@ class AsyncTokenRefresher:
             headless=True,
         )
 
-        # If headless refresh can't obtain a full session, or the session silently
-        # degraded to visitor scope, retry once in visible mode so the user can
-        # complete any login/challenge. This keeps full job details working.
-        if not success or not self.cookie_manager.is_authenticated:
-            reason = (
-                "cookie jar too small" if not success
-                else "session is visitor (not logged in)"
-            )
-            logger.warning(
-                f"[REFRESH] Headless refresh incomplete ({reason}); retrying once in visible mode..."
-            )
+        # If headless refresh can't obtain a full session, fall back to visible
+        # mode once so the user can complete any login/challenge.
+        if not success and len(self.cookie_manager.raw_cookies or []) < 30:
+            logger.warning("[REFRESH] Headless refresh failed (cookie jar too small); retrying once in visible mode...")
             return self.cookie_manager.refresh(
                 notify_callback=None,
                 max_retries=1,

@@ -19,6 +19,6 @@
   ],
   "fetch_interval_seconds": 60,
   "jobs_per_fetch": 10,
-  "fetch_details": true,
+  "fetch_details": false,
   "token_refresh_hours": 11
 }

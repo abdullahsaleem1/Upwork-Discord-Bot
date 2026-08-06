@@ -255,12 +255,18 @@ class CookieManager:
         logger.info(f"Cookies saved and token timestamp recorded: {len(self.raw_cookies)} cookies")
 
     def get_auth_token(self):
-        """Return the best available auth token (localStorage token preferred)."""
+        """Return the best available auth token.
+
+        Upwork's search GraphQL alias is authenticated with the
+        'UniversalSearchNuxt_vt' cookie token for visitor sessions. The localStorage
+        oauth token is used by other aliases (e.g. job details, only when logged in)
+        and frequently returns 401 for search, so it is a fallback here.
+        """
         return (
-            self.local_storage_token or
             self.cookies_dict.get('UniversalSearchNuxt_vt') or
             self.cookies_dict.get('visitor_gql_token') or
             self.cookies_dict.get('visitor_topnav_gql_token') or
+            self.local_storage_token or
             self.cookies_dict.get('asct_vt', '')
         )
 
@@ -281,6 +287,34 @@ class CookieManager:
             return False
 
     @staticmethod
+    def _read_local_storage_token(driver) -> str:
+        """Read an oauth token from the page's localStorage (any likely key)."""
+        try:
+            result = driver.execute_script("""
+                var candidates = [
+                    'oauth2_global_js_token',
+                    'x-oauth2_global_js_token',
+                    'oauth2_js_token',
+                    'session_token'
+                ];
+                for (var i = 0; i < candidates.length; i++) {
+                    var v = localStorage.getItem(candidates[i]);
+                    if (v && v.length > 20) { return v; }
+                }
+                for (var i = 0; i < localStorage.length; i++) {
+                    var k = localStorage.key(i);
+                    if (k && k.toLowerCase().indexOf('token') !== -1) {
+                        var v = localStorage.getItem(k);
+                        if (v && v.length > 20) { return v; }
+                    }
+                }
+                return '';
+            """)
+            return str(result or '').strip()
+        except Exception:
+            return ""
+
+    @staticmethod
     def _verify_authenticated(driver) -> bool:
         """Definitively check the session token has full (logged-in) oauth2 scope.
 
@@ -291,9 +325,11 @@ class CookieManager:
         background refresh.
         """
         try:
+            token = CookieManager._read_local_storage_token(driver)
+            if not token:
+                return False
             result = driver.execute_script("""
-                var token = localStorage.getItem('oauth2_global_js_token') || '';
-                if (!token) { return 'NO_TOKEN'; }
+                var token = arguments[0];
                 var xhr = new XMLHttpRequest();
                 xhr.open('POST', '/api/graphql/v1?alias=visitorJobDetails', false);
                 xhr.setRequestHeader('Content-Type', 'application/json');
@@ -303,8 +339,8 @@ class CookieManager:
                     variables: {ciphertext: '~022084279516251379917'}
                 }));
                 return xhr.status + '|' + xhr.responseText;
-            """)
-            if not result or result.startswith('NO_TOKEN'):
+            """, token)
+            if not result:
                 return False
             status, _, body = result.partition('|')
             if str(status).strip() != '200':
@@ -312,6 +348,20 @@ class CookieManager:
             return 'permissions/scopes' not in body
         except Exception:
             return False
+
+    @staticmethod
+    def _enter_pressed() -> bool:
+        """Non-blocking check for an Enter keypress (used as a manual "I'm done" signal)."""
+        if os.name == 'nt':
+            try:
+                import msvcrt
+                if msvcrt.kbhit():
+                    key = msvcrt.getch()
+                    if key in (b'\r', b'\n'):
+                        return True
+            except Exception:
+                pass
+        return False
 
     def is_expired(self):
         """Return True if the cookie jar is older than the allowed age."""
@@ -393,7 +443,7 @@ class CookieManager:
                     # Read fresh cookies from the browser.
                     new_cookies = sb.driver.get_cookies()
                     # EXTRACT AUTH TOKEN FROM LOCALSTORAGE (Phase 3, Page 17 of Guide)
-                    auth_token = sb.driver.execute_script("return localStorage.getItem('oauth2_global_js_token')")
+                    auth_token = self._read_local_storage_token(sb.driver)
                     
                     if not new_cookies:
                         error_msg = f"No cookies retrieved from browser (attempt {attempt + 1}/{max_retries})"
@@ -425,12 +475,6 @@ class CookieManager:
                             f"✅ Auth Refreshed! Cookies: {len(new_cookies)} | Token found: {bool(new_token)} "
                             f"| Logged-in (full job details): {authenticated}"
                         )
-                        if not authenticated:
-                            logger.warning(
-                                "Session is a VISITOR session - client info, proposals and full "
-                                "descriptions will be unavailable. To log in once and keep it: "
-                                "python -m auth.cookie_manager --login"
-                            )
                         return (True, None)
                     else:
                         error_msg = (
@@ -453,8 +497,12 @@ class CookieManager:
         
         return (False, "All refresh attempts failed")
 
-    def login(self, timeout_seconds: int = 300) -> bool:
+    def login(self, timeout_seconds: int = 600) -> bool:
         """Open a visible browser and wait for the user to log in to Upwork.
+
+        IMPORTANT: the login must happen in the NEW browser window that this
+        command opens (it has its own isolated profile). Logging into your normal
+        Chrome does NOT apply here.
 
         The session is stored in a persistent Chrome profile and the cookies/token
         are saved, so the background refresher can keep it alive without the user
@@ -482,39 +530,66 @@ class CookieManager:
                 # Work page - logged-out visitors get redirected to a login page.
                 sb.driver.get("https://www.upwork.com/nx/find-work/")
 
-                print("=" * 60)
-                print("LOG IN TO UPWORK IN THE BROWSER WINDOW.")
-                print("This window will auto-detect the login and save the session.")
-                print("=" * 60)
+                print("=" * 70)
+                print("LOG IN TO UPWORK IN THE NEW BROWSER WINDOW THAT OPENED.")
+                print("(Your normal Chrome login does not apply - this bot uses")
+                print(" its own isolated browser profile.)")
+                print()
+                print("After you finish logging in, either:")
+                print("  - press ENTER here, or")
+                print("  - wait for auto-detection.")
+                print("=" * 70)
 
                 start = time.time()
+                logged_in = False
+                last_verify = 0.0
                 while time.time() - start < timeout_seconds:
                     try:
-                        if not self._detect_login_state(sb.driver):
-                            # Still on the login wall - keep waiting.
-                            time.sleep(2)
-                            continue
-                        if self._verify_authenticated(sb.driver):
+                        if self._enter_pressed():
+                            print("\n[LOGIN] Enter pressed - capturing session...")
+                            logged_in = True
                             break
-                        time.sleep(2)
+                        # Auto-detect: off the login wall AND a session token exists.
+                        if (self._detect_login_state(sb.driver)
+                                and self._read_local_storage_token(sb.driver)):
+                            # Definitive scope check, throttled so we don't spam Upwork.
+                            if time.time() - last_verify >= 15:
+                                last_verify = time.time()
+                                if self._verify_authenticated(sb.driver):
+                                    logged_in = True
+                                    break
                     except Exception:
-                        time.sleep(2)
+                        pass
+                    elapsed = int(time.time() - start)
+                    if elapsed % 30 == 0:
+                        print(f"[LOGIN] Still waiting ({elapsed}s)... press ENTER when done logging in.")
+                    time.sleep(2)
 
-                if not self._verify_authenticated(sb.driver):
-                    logger.error("Login timeout/not detected. Run again and complete login in the browser.")
+                if not logged_in:
+                    logger.error("Login timeout/not detected. Run again and complete login in the browser window.")
                     return False
 
-                # Capture the authenticated session.
+                # Capture the authenticated session from the search page, where the
+                # SPA has loaded and populated the oauth token in localStorage.
                 sb.driver.get("https://www.upwork.com/nx/search/jobs/?q=python+developer")
-                time.sleep(12)
+                time.sleep(15)
                 new_cookies = sb.driver.get_cookies()
-                auth_token = sb.driver.execute_script("return localStorage.getItem('oauth2_global_js_token')")
+                auth_token = self._read_local_storage_token(sb.driver)
                 if auth_token:
                     self.local_storage_token = auth_token
                 if new_cookies:
                     self.save_cookies(new_cookies)
-                self._save_auth_status(True, auth_token)
-                logger.info("✅ Upwork login captured and persisted. Full job details are now available.")
+
+                authenticated = self._verify_authenticated(sb.driver)
+                self._save_auth_status(authenticated, auth_token)
+                if authenticated:
+                    logger.info("✅ Upwork login captured and persisted. Full job details are now available.")
+                else:
+                    logger.warning(
+                        "Session saved, but it appears to be a VISITOR session. "
+                        "If you logged in, please re-run: python -m auth.cookie_manager --login "
+                        "and make sure you complete the login in the new browser window."
+                    )
                 return True
         except Exception as e:
             logger.error(f"Login failed: {e}")
