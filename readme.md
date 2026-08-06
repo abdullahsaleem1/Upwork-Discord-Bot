@@ -46,7 +46,13 @@ pip install -r requirements.txt
 
 ### 1) Discord token (`.env`)
 
-Create a file named `.env` in the project root:
+Copy the provided example and fill in your token:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Then edit `.env`:
 
 ```env
 DISCORD_TOKEN=YOUR_DISCORD_BOT_TOKEN
@@ -166,11 +172,11 @@ python -m scraper.upwork_scraper --keyword "python" --count 10
 If results appear but the bot reports nothing new, existing jobs were already marked seen. To start fresh or seed:
 
 ```powershell
-python -m database.db_manager --list
+python -m database.db_manager --clear
 python -m database.db_manager --mark-current-seen --count 5
 ```
 
-(`--mark-current-seen` pre-seeds the DB with currently-live jobs so old listings are not re-posted after a DB reset.)
+(`--clear` wipes previously seen jobs so they get re-posted; `--mark-current-seen` pre-seeds the DB with currently-live jobs so old listings are not re-posted after a DB reset.)
 
 ## Running the bot
 
@@ -216,7 +222,7 @@ python -m auth.token_refresher --force
 
 ## Security notes
 
-- `.env` and `upwork_cookies.json` are intentionally ignored by Git (see [.gitignore](.gitignore)). Do not commit/share them.
+- `.env`, `upwork_cookies.json`, and `upwork_auth_status.json` are intentionally ignored by Git (see [.gitignore](.gitignore)). Do not commit/share them. Only `.env.example` is committed as a template.
 - Treat Discord tokens and Upwork cookies like passwords.
 
 ## Legal / Terms

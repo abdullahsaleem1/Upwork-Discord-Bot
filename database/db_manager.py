@@ -165,34 +165,6 @@ class DatabaseManager:
                 logger.error(f"mark_job_seen error: {e}")
                 return False
 
-    def get_seen_jobs_count(self) -> int:
-        with self.db_lock:  # Thread-safe read
-            try:
-                cursor = self._get_cursor()
-                cursor.execute("SELECT COUNT(*) as total FROM seen_jobs")
-                result = cursor.fetchone()
-                cursor.close()
-                return result['total'] if result else 0
-            except sqlite3.Error as e:
-                logger.error(f"Count error: {e}")
-                return 0
-
-    def get_recent_jobs(self, limit: int = 10) -> list:
-        with self.db_lock:  # Thread-safe read
-            try:
-                cursor = self._get_cursor()
-                cursor.execute(
-                    """SELECT job_id, url_source, title, budget, job_type, description, url, posted_time, first_seen
-                       FROM seen_jobs ORDER BY first_seen DESC LIMIT ?""",
-                    (limit,)
-                )
-                result = cursor.fetchall()
-                cursor.close()
-                return result
-            except sqlite3.Error as e:
-                logger.error(f"Recent jobs error: {e}")
-                return []
-
     def cleanup_old_jobs(self, days: int = 30) -> int:
         """Delete jobs older than the given number of days."""
         with self.db_lock:  # Thread-safe write

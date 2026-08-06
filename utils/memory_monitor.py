@@ -40,11 +40,3 @@ class MemoryMonitor:
             return 'warning'
 
         return 'ok'
-
-    def get_status_dict(self) -> dict:
-        """Return a status dictionary."""
-        return {
-            'memory_mb': round(self.get_memory_mb(), 1),
-            'uptime_hours': round(self.get_uptime_hours(), 2),
-            'cpu_percent': self.process.cpu_percent(),
-        }

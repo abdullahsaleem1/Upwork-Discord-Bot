@@ -7,7 +7,6 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-import httpx
 from seleniumbase import SB
 
 logger = logging.getLogger(__name__)
@@ -40,10 +39,6 @@ class CookieManager:
         )
         self.load_cookies()
         self._load_auth_status()
-
-    def set_refresh_threshold_hours(self, hours: float) -> None:
-        """Override the proactive-refresh threshold (from config.json)."""
-        self._refresh_threshold_hours = max(1.0, float(hours))
 
     def _load_auth_status(self) -> None:
         """Restore the last known logged-in state and localStorage token (best-effort)."""
@@ -144,26 +139,6 @@ class CookieManager:
             cookie_map.setdefault(str(name), str(value))
         return cookie_map
 
-    def get_httpx_cookies(self) -> httpx.Cookies:
-        """Return an httpx-compatible cookie jar preserving domain/path."""
-        jar = httpx.Cookies()
-        for c in self.raw_cookies or []:
-            name = c.get('name')
-            value = c.get('value')
-            if not name or value is None:
-                continue
-            domain = c.get('domain')
-            path = c.get('path') or '/'
-            try:
-                jar.set(str(name), str(value), domain=domain, path=path)
-            except Exception:
-                # Fall back to no domain/path if a specific cookie is malformed.
-                try:
-                    jar.set(str(name), str(value))
-                except Exception:
-                    continue
-        return jar
-
     def get_cookiejar(self) -> http.cookiejar.CookieJar:
         """Return a requests/curl_cffi-compatible CookieJar preserving domain/path.
 
@@ -203,31 +178,6 @@ class CookieManager:
             except Exception:
                 continue
         return jar
-
-    def get_cookie_header(self) -> str:
-        """Return a single Cookie header string (best-effort).
-
-        Note: A raw header cannot represent multiple cookies with the same name
-        on different domains/paths, so this is only for parity testing.
-        """
-        merged: dict[str, str] = {}
-        for c in self.raw_cookies or []:
-            name = c.get('name')
-            value = c.get('value')
-            if not name or value is None:
-                continue
-            name = str(name)
-            value = str(value)
-
-            # Never send localStorage-derived token as a cookie.
-            if name == 'oauth2_global_js_token':
-                continue
-            # Re-insert to keep the last-seen value and preserve last-seen order.
-            if name in merged:
-                del merged[name]
-            merged[name] = value
-
-        return '; '.join([f"{k}={v}" for k, v in merged.items()])
 
     def save_cookies(self, raw_cookies):
         """Persist cookies to disk.

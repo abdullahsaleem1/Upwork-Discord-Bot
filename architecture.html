@@ -42,6 +42,7 @@ flowchart LR
     %% Local files
     Config[config.json]
     Cookies[upwork_cookies.json]
+    AuthStatus[upwork_auth_status.json]
     DBFile[(SQLite DB\nupwork_jobs.db)]
 
     %% App components
@@ -66,6 +67,7 @@ flowchart LR
 
     subgraph Utils[utils/]
         MM[memory_monitor.py\nMemoryMonitor]
+        TS[text_sanitizer.py\nTextSanitizer]
     end
 
     %% Control/data flow
@@ -82,6 +84,8 @@ flowchart LR
     CM <--> Upwork
     CM --> Cookies
     Cookies --> CM
+    CM --> AuthStatus
+    AuthStatus --> CM
 
     %% Persistence
     Main --> DBM
@@ -100,7 +104,7 @@ flowchart LR
                     <span class="text-indigo-500 mr-2 mt-1">
                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
                     </span>
-                    <span><strong>Orchestrator:</strong> <code>main.py</code> drives the runtime. It handles configuration, Discord coordination, scraping intervals, auth refreshes, and database persistence.</span>
+                    <span><strong>Orchestrator:</strong> <code>main.py</code> drives the runtime. It handles configuration (hot-reloaded from <code>config.json</code>), Discord coordination, scraping intervals, auth refreshes, and database persistence. Keywords can be added by creating text channels inside a Discord category named <code>upwork</code>.</span>
                 </li>
                 <li class="flex items-start">
                     <span class="text-indigo-500 mr-2 mt-1">
@@ -112,7 +116,7 @@ flowchart LR
                     <span class="text-indigo-500 mr-2 mt-1">
                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
                     </span>
-                    <span><strong>Authentication:</strong> The <code>auth/</code> module tracks session validity. If the scraper hits a 401/403, it triggers browser automation to refresh tokens/cookies and saves them to <code>upwork_cookies.json</code>.</span>
+                    <span><strong>Authentication:</strong> The <code>auth/</code> module tracks session validity. If the scraper hits a 401/403, it triggers browser automation to refresh tokens/cookies and saves them to <code>upwork_cookies.json</code> (<code>upwork_auth_status.json</code> records whether the session is logged-in or a visitor). Search works with a visitor session via <code>curl_cffi</code>; full job details additionally require a logged-in oauth2 scope.</span>
                 </li>
                 <li class="flex items-start">
                     <span class="text-indigo-500 mr-2 mt-1">
@@ -124,7 +128,7 @@ flowchart LR
                     <span class="text-indigo-500 mr-2 mt-1">
                         <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
                     </span>
-                    <span><strong>Utilities:</strong> <code>utils/</code> provides basic memory monitoring for stability.</span>
+                    <span><strong>Utilities:</strong> <code>utils/</code> provides basic memory monitoring (<code>memory_monitor.py</code>) and text sanitization of Upwork highlight markers (<code>text_sanitizer.py</code>).</span>
                 </li>
             </ul>
         </div>

@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 from urllib.parse import quote_plus
 from datetime import datetime, timezone
